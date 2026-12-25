@@ -1496,7 +1496,8 @@ def commit_two_files_transactional(
 
     boot_tmp = boot_dst.parent / f".{boot_dst.name}.azuropt.{os.getpid()}.tmp"
     ggm_tmp = ggm_dst.parent / f".{ggm_dst.name}.azuropt.{os.getpid()}.tmp"
-    replaced_any = False
+    boot_replaced = False
+    ggm_replaced = False
     try:
         for tmp_path, payload, exp_sha in (
             (boot_tmp, new_boot_bytes, new_boot_sha),
@@ -1513,7 +1514,7 @@ def commit_two_files_transactional(
         if pre_boot["exists"]:
             set_file_readonly(boot_dst, False)
         os.replace(boot_tmp, boot_dst)
-        replaced_any = True
+        boot_replaced = True
         expected_single = expected_live["ggm"]
         actual_ggm = inspect_target_file(ggm_dst)
         if actual_ggm["exists"] != bool(expected_single["exists"]) or (
@@ -1523,6 +1524,7 @@ def commit_two_files_transactional(
         if actual_ggm["exists"]:
             set_file_readonly(ggm_dst, False)
         os.replace(ggm_tmp, ggm_dst)
+        ggm_replaced = True
 
         if sha256_file(boot_dst) != new_boot_sha or sha256_file(ggm_dst) != new_ggm_sha:
             raise RuntimeError("目标文件替换后 SHA-256 校验失败，触发回滚。")
@@ -1541,7 +1543,49 @@ def commit_two_files_transactional(
                     p.unlink()
                 except OSError:
                     pass
-        if replaced_any:
+        if boot_replaced or ggm_replaced:
+            try:
+                boot_kind = _txn_file_kind(
+                    inspect_target_file(boot_dst), pre_boot["exists"], pre_boot["sha256"], new_boot_sha
+                )
+                ggm_kind = _txn_file_kind(
+                    inspect_target_file(ggm_dst), pre_ggm["exists"], pre_ggm["sha256"], new_ggm_sha
+                )
+            except Exception as rb_exc:
+                raise RuntimeError(
+                    f"事务提交失败且回滚现场校验失败，现场已保留在 .txn.json / .txn_rollback: {rb_exc}"
+                )
+            if "other" in (boot_kind, ggm_kind):
+                conflict = "、".join(
+                    label
+                    for label, kind in (("boot.config", boot_kind), ("globalgamemanagers", ggm_kind))
+                    if kind == "other"
+                )
+                try:
+                    if boot_replaced and boot_kind == "after":
+                        _restore_txn_target(
+                            boot_dst, rb_boot, pre_boot["exists"], pre_boot["sha256"], pre_boot["readonly"]
+                        )
+                    if ggm_replaced and ggm_kind == "after":
+                        _restore_txn_target(
+                            ggm_dst, rb_ggm, pre_ggm["exists"], pre_ggm["sha256"], pre_ggm["readonly"]
+                        )
+                    _restore_txn_state(
+                        {
+                            "state_before_exists": state_before_exists,
+                            "state_before_sha256": sha256_bytes(state_before_bytes) if state_before_bytes is not None else None,
+                        },
+                        state_before_bytes,
+                    )
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"事务提交失败且部分撤销失败，外部修改与回滚现场均已保留在 .txn.json / .txn_rollback: {rb_exc}"
+                    )
+                raise RuntimeError(
+                    f"检测到 {conflict} 在提交过程中被外部修改（内容既非事务前副本，也非本次事务写入），已中止并回滚。"
+                    "逐文件判定：仅自动撤销确认仍为本事务写入的文件，外部修改保持不变；"
+                    ".txn.json 与 .txn_rollback 已保留，请人工核对冲突文件后再重试。"
+                )
             try:
                 _restore_txn_target(
                     boot_dst, rb_boot, pre_boot["exists"], pre_boot["sha256"], pre_boot["readonly"]
